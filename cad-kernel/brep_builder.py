@@ -11,19 +11,21 @@ from typing import Any
 import build123d as b3d
 import numpy as np
 import trimesh
+from OCP.Approx import Approx_Centripetal
+from OCP.Bnd import Bnd_Box
 from OCP.BRepBuilderAPI import (
     BRepBuilderAPI_MakeEdge,
     BRepBuilderAPI_MakeFace,
     BRepBuilderAPI_MakeWire,
 )
 from OCP.BRep import BRep_Tool
+from OCP.BRepBndLib import BRepBndLib
 from OCP.BRepCheck import BRepCheck_Analyzer
 from OCP.BRepGProp import BRepGProp_Face
 from OCP.BRepMesh import BRepMesh_IncrementalMesh
 from OCP.GeomAbs import GeomAbs_C2
 from OCP.GeomAPI import GeomAPI_PointsToBSpline
 from OCP.gp import gp_Dir, gp_Pln, gp_Pnt, gp_Vec
-from OCP.ShapeFix import ShapeFix_Face
 from OCP.TopAbs import TopAbs_FACE, TopAbs_REVERSED
 from OCP.TopExp import TopExp_Explorer
 from OCP.TopLoc import TopLoc_Location
@@ -116,22 +118,45 @@ def _orient_ring(raw_pts: list[tuple[float, float]], ccw: bool, min_area: float 
 
 
 def _fit_bspline_span(pts: list[tuple[float, float]]) -> Any:
-    """Fit an analytical C2 OpenCascade B-Spline edge across smooth sampled curve points."""
+    """Fit a bounded analytical C2 OpenCascade cubic B-Spline edge without bounding-box overshoot."""
     n = len(pts)
     arr = TColgp_Array1OfPnt(1, n)
+    sxs = [p[0] for p in pts]
+    sys_ = [p[1] for p in pts]
     for idx, (x, y) in enumerate(pts, start=1):
         arr.SetValue(idx, gp_Pnt(x, y, 0.0))
-    curve = GeomAPI_PointsToBSpline(arr, 3, 6, GeomAbs_C2, 2e-3).Curve()
-    return BRepBuilderAPI_MakeEdge(curve).Edge()
+    curve = GeomAPI_PointsToBSpline(arr, Approx_Centripetal, 3, 3, GeomAbs_C2, 0.015).Curve()
+    edge = BRepBuilderAPI_MakeEdge(curve).Edge()
+    box = Bnd_Box()
+    BRepBndLib.Add_s(edge, box)
+    xmin, ymin, _, xmax, ymax, _ = box.Get()
+    diag = math.hypot(max(sxs) - min(sxs), max(sys_) - min(sys_))
+    pad = max(0.35, 0.12 * diag)
+    if xmin < min(sxs) - pad or xmax > max(sxs) + pad or ymin < min(sys_) - pad or ymax > max(sys_) + pad:
+        raise ValueError("B-Spline overshoot exceeded span bounds")
+    return edge
 
 
-def _ring_to_ocp_wire(ring: list[tuple[float, float]]) -> Any:
+def _ring_to_ocp_wire(ring: list[tuple[float, float]], allow_splines: bool = True) -> Any:
     """Convert a closed 2D ring into an OpenCascade wire with analytical C2 B-Splines on curves & crisp lines on sharp corners."""
     n = len(ring)
     if n < 3:
         return None
     mw = BRepBuilderAPI_MakeWire()
     edges_added = 0
+
+    def _add_polyline_span(span: list[tuple[float, float]]) -> None:
+        nonlocal edges_added
+        for k in range(len(span) - 1):
+            x1, y1 = span[k]
+            x2, y2 = span[k + 1]
+            if math.hypot(x2 - x1, y2 - y1) > 1e-4:
+                mw.Add(BRepBuilderAPI_MakeEdge(gp_Pnt(x1, y1, 0.0), gp_Pnt(x2, y2, 0.0)).Edge())
+                edges_added += 1
+
+    if not allow_splines:
+        _add_polyline_span(ring + [ring[0]])
+        return mw.Wire() if edges_added >= 3 and mw.IsDone() else None
 
     # Detect sharp CAD corner indices (turn > ~34 deg) so rectangles/emblems stay sharp while ovals/petals become smooth C2 splines
     corners: list[int] = []
@@ -147,15 +172,6 @@ def _ring_to_ocp_wire(ring: list[tuple[float, float]]) -> Any:
             dot = (u1x * u2x + u1y * u2y) / (l1 * l2)
             if dot < cos_thresh:
                 corners.append(i)
-
-    def _add_polyline_span(span: list[tuple[float, float]]) -> None:
-        nonlocal edges_added
-        for k in range(len(span) - 1):
-            x1, y1 = span[k]
-            x2, y2 = span[k + 1]
-            if math.hypot(x2 - x1, y2 - y1) > 1e-4:
-                mw.Add(BRepBuilderAPI_MakeEdge(gp_Pnt(x1, y1, 0.0), gp_Pnt(x2, y2, 0.0)).Edge())
-                edges_added += 1
 
     if not corners and n >= 8:
         # Fully smooth closed loop -> split into 2 continuous C2 B-Spline halves to eliminate faceting cleanly
@@ -204,15 +220,7 @@ def _ring_to_ocp_wire(ring: list[tuple[float, float]]) -> Any:
 
     if edges_added < 2 or not mw.IsDone():
         # Clean fallback straight-edge wire if spline chaining reported tolerance edge error
-        mw_fb = BRepBuilderAPI_MakeWire()
-        cnt = 0
-        for i in range(n):
-            x1, y1 = ring[i]
-            x2, y2 = ring[(i + 1) % n]
-            if math.hypot(x2 - x1, y2 - y1) > 1e-4:
-                mw_fb.Add(BRepBuilderAPI_MakeEdge(gp_Pnt(x1, y1, 0.0), gp_Pnt(x2, y2, 0.0)).Edge())
-                cnt += 1
-        return mw_fb.Wire() if cnt >= 3 and mw_fb.IsDone() else None
+        return _ring_to_ocp_wire(ring, allow_splines=False)
     return mw.Wire()
 
 
@@ -220,30 +228,25 @@ def _make_ocp_face(outer: list[tuple[float, float]], holes: list[list[tuple[floa
     eo = _orient_ring(outer, ccw=True, min_area=0.08)
     if not eo:
         return None, 0
-    ow = _ring_to_ocp_wire(eo)
-    if ow is None:
-        return None, 0
-    mf = BRepBuilderAPI_MakeFace(_XY_PLANE, ow, True)
-    for hr in holes:
-        ei = _orient_ring(hr, ccw=False, min_area=0.05)
-        if not ei:
+    eis = [ei for hr in holes if (ei := _orient_ring(hr, ccw=False, min_area=0.05))]
+    for allow_splines in (True, False):
+        ow = _ring_to_ocp_wire(eo, allow_splines=allow_splines)
+        if ow is None:
             continue
-        iw = _ring_to_ocp_wire(ei)
-        if iw is not None:
-            mf.Add(iw)
-    if not mf.IsDone():
-        return None, 0
-    raw_face = mf.Face()
-    try:
-        if not BRepCheck_Analyzer(raw_face).IsValid():
-            sf = ShapeFix_Face(raw_face)
-            sf.Perform()
-            raw_face = sf.Face()
-            if not BRepCheck_Analyzer(raw_face).IsValid():
-                return None, 0
-    except Exception:
-        return None, 0
-    return b3d.Face(raw_face), len(eo)
+        mf = BRepBuilderAPI_MakeFace(_XY_PLANE, ow, True)
+        for ei in eis:
+            iw = _ring_to_ocp_wire(ei, allow_splines=allow_splines)
+            if iw is not None:
+                mf.Add(iw)
+        if not mf.IsDone():
+            continue
+        raw_face = mf.Face()
+        try:
+            if BRepCheck_Analyzer(raw_face).IsValid():
+                return b3d.Face(raw_face), len(eo)
+        except Exception:
+            continue
+    return None, 0
 
 
 def _polygon_to_faces_with_insets(

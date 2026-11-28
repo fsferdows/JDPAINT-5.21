@@ -79,38 +79,51 @@ export class NeuralVision {
     return out;
   }
 
+  static _withTimeout(promise, ms = 35000, label = 'NeuralVision model load') {
+    let timer = null;
+    return Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+      }),
+    ]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
+  }
+
   static async _getDepthPipeline(onProgress = null) {
     if (NeuralVision._depthPipe) return NeuralVision._depthPipe;
-    if (NeuralVision._depthLoading) return NeuralVision._depthLoading;
-
-    NeuralVision._depthLoading = (async () => {
-      const { pipeline, env } = await import('@huggingface/transformers');
-      env.allowLocalModels = false;
-      env.useBrowserCache = true;
-      const device = await NeuralVision._detectDevice();
-      const progressCb = (ev) => {
-        if (!onProgress || !ev) return;
-        if (ev.status === 'progress' && typeof ev.progress === 'number') {
-          onProgress(1, 10 + Math.round(ev.progress * 0.25), `Loading Neural Depth AI (${device.toUpperCase()}): ${Math.round(ev.progress)}%`);
+    if (!NeuralVision._depthLoading) {
+      NeuralVision._depthLoading = (async () => {
+        const { pipeline, env } = await import('@huggingface/transformers');
+        env.allowLocalModels = false;
+        env.useBrowserCache = true;
+        const device = await NeuralVision._detectDevice();
+        const progressCb = (ev) => {
+          if (!onProgress || !ev) return;
+          if (ev.status === 'progress' && typeof ev.progress === 'number') {
+            onProgress(1, 10 + Math.round(ev.progress * 0.25), `Loading Neural Depth AI (${device.toUpperCase()}): ${Math.round(ev.progress)}%`);
+          }
+        };
+        try {
+          NeuralVision._depthPipe = await pipeline('depth-estimation', 'onnx-community/depth-anything-v2-small', {
+            device,
+            dtype: 'q8',
+            progress_callback: progressCb,
+          });
+        } catch (_primaryErr) {
+          NeuralVision._depthPipe = await pipeline('depth-estimation', 'Xenova/depth-anything-small-hf', {
+            device: 'wasm',
+            progress_callback: progressCb,
+          });
         }
-      };
-      try {
-        NeuralVision._depthPipe = await pipeline('depth-estimation', 'onnx-community/depth-anything-v2-small', {
-          device,
-          dtype: 'q8',
-          progress_callback: progressCb,
-        });
-      } catch (_primaryErr) {
-        NeuralVision._depthPipe = await pipeline('depth-estimation', 'Xenova/depth-anything-small-hf', {
-          device: 'wasm',
-          progress_callback: progressCb,
-        });
-      }
-      return NeuralVision._depthPipe;
-    })();
+        return NeuralVision._depthPipe;
+      })();
+      NeuralVision._depthLoading.catch(() => {});
+    }
 
     try {
-      return await NeuralVision._depthLoading;
+      return await NeuralVision._withTimeout(NeuralVision._depthLoading, 35000, 'Depth-Anything V2');
     } catch (err) {
       NeuralVision._depthLoading = null;
       throw err;
@@ -119,29 +132,30 @@ export class NeuralVision {
 
   static async _getMattePipeline(onProgress = null) {
     if (NeuralVision._mattePipe) return NeuralVision._mattePipe;
-    if (NeuralVision._matteLoading) return NeuralVision._matteLoading;
-
-    NeuralVision._matteLoading = (async () => {
-      const { pipeline, env } = await import('@huggingface/transformers');
-      env.allowLocalModels = false;
-      env.useBrowserCache = true;
-      const device = await NeuralVision._detectDevice();
-      const progressCb = (ev) => {
-        if (!onProgress || !ev) return;
-        if (ev.status === 'progress' && typeof ev.progress === 'number') {
-          onProgress(1, 5 + Math.round(ev.progress * 0.12), `Loading Salient Cutout AI (${device.toUpperCase()}): ${Math.round(ev.progress)}%`);
-        }
-      };
-      NeuralVision._mattePipe = await pipeline('background-removal', 'Xenova/modnet', {
-        device,
-        dtype: 'q8',
-        progress_callback: progressCb,
-      });
-      return NeuralVision._mattePipe;
-    })();
+    if (!NeuralVision._matteLoading) {
+      NeuralVision._matteLoading = (async () => {
+        const { pipeline, env } = await import('@huggingface/transformers');
+        env.allowLocalModels = false;
+        env.useBrowserCache = true;
+        const device = await NeuralVision._detectDevice();
+        const progressCb = (ev) => {
+          if (!onProgress || !ev) return;
+          if (ev.status === 'progress' && typeof ev.progress === 'number') {
+            onProgress(1, 5 + Math.round(ev.progress * 0.12), `Loading Salient Cutout AI (${device.toUpperCase()}): ${Math.round(ev.progress)}%`);
+          }
+        };
+        NeuralVision._mattePipe = await pipeline('background-removal', 'Xenova/modnet', {
+          device,
+          dtype: 'q8',
+          progress_callback: progressCb,
+        });
+        return NeuralVision._mattePipe;
+      })();
+      NeuralVision._matteLoading.catch(() => {});
+    }
 
     try {
-      return await NeuralVision._matteLoading;
+      return await NeuralVision._withTimeout(NeuralVision._matteLoading, 35000, 'MODNet');
     } catch (err) {
       NeuralVision._matteLoading = null;
       throw err;

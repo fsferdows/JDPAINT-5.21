@@ -1065,15 +1065,23 @@ document.addEventListener('DOMContentLoaded', () => {
    * Sync high-precision M1 Vision / Photometric relief heightmap into reliefEngine within exact aspect fit bounds.
    */
   async function syncHighAccuracyBaseRelief(imgElement, opts = {}) {
-    await reliefEngine.loadImageHighAccuracyAsync(imgElement, opts, opts.onProgress || null);
+    let visionRes = null;
     try {
-      const visionRes = await CadKernelBridge.reconstruct3DViaVision(imgElement, {
+      opts.onProgress?.(18, 'Synthesizing M1 Neural / Photometric 3D depth relief...');
+      visionRes = await CadKernelBridge.reconstruct3DViaVision(imgElement, {
         resolution: Math.max(512, reliefEngine.resolution || 384),
         removeBg: opts.removeWhiteBg ?? true,
         delight: true,
         invert: !!opts.invert,
       });
-      if (!visionRes?.depth || !visionRes.width || !visionRes.height) return;
+    } catch (_err) {
+      visionRes = null;
+    }
+    if (!visionRes?.depth || !visionRes.width || !visionRes.height) {
+      await reliefEngine.loadImageHighAccuracyAsync(imgElement, opts, opts.onProgress || null);
+      return;
+    }
+    try {
       const N = reliefEngine.resolution;
       const fit = ImageVectorizer.getImageFitBounds(imgElement, reliefEngine.width, reliefEngine.height);
       const rb = visionRes.roiBox || { x: 0, y: 0, w: imgElement.naturalWidth || 1, h: imgElement.naturalHeight || 1, img_w: imgElement.naturalWidth || 1, img_h: imgElement.naturalHeight || 1 };
@@ -1129,9 +1137,12 @@ document.addEventListener('DOMContentLoaded', () => {
         }
       }
       viewport3D.setReferenceDesignTexture(texImg, texBounds);
-      reliefEngine.notify();
+      if (!opts.deferNotify) {
+        reliefEngine.notify();
+      }
+      opts.onProgress?.(100, `Precision ${N}×${N} M1 3D relief surface ready!`);
     } catch (_err) {
-      // Keep Pure-JS high-accuracy heightmap when bridge is offline
+      await reliefEngine.loadImageHighAccuracyAsync(imgElement, opts, opts.onProgress || null);
     }
   }
 
@@ -1145,8 +1156,9 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     const opts = getTraceOptions();
-    if (opts.traceQuality >= 2048 && reliefEngine.resolution < 512) {
-      reliefEngine.setResolution(512);
+    const targetRelRes = opts.traceQuality >= 3840 ? 640 : 512;
+    if (opts.traceQuality >= 2048 && reliefEngine.resolution < targetRelRes) {
+      reliefEngine.setResolution(targetRelRes);
     }
     const prog = beginPipelineProgress('Precision 2D Auto-Trace & Contour Fit');
     prog.update(6, `Stage 1/5 (6%): Calibrating ${opts.traceMode.toUpperCase()} (${Math.round(opts.detail * 100)}% detail) depth field...`);
@@ -1159,6 +1171,7 @@ document.addEventListener('DOMContentLoaded', () => {
         invert: opts.invert,
         removeWhiteBg: document.getElementById('relief-remove-bg')?.checked ?? true,
         denoise: true,
+        deferNotify: true,
         onProgress: (rPct, rLabel) => {
           prog.update(6 + Math.round(rPct * 0.14), rLabel);
         },
@@ -1289,8 +1302,9 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     const opts = getTraceOptions();
-    if (opts.traceQuality >= 2048 && reliefEngine.resolution < 512) {
-      reliefEngine.setResolution(512);
+    const targetRelRes = opts.traceQuality >= 3840 ? 640 : 512;
+    if (opts.traceQuality >= 2048 && reliefEngine.resolution < targetRelRes) {
+      reliefEngine.setResolution(targetRelRes);
     }
     const style = document.getElementById('relief-style')?.value || 'sculpted';
     const edgeStrength = parseFloat(document.getElementById('relief-edge-strength')?.value) || 0.35;
@@ -1307,6 +1321,7 @@ document.addEventListener('DOMContentLoaded', () => {
       invert: opts.invert,
       removeWhiteBg,
       denoise: true,
+      deferNotify: true,
       onProgress: (rPct, rLabel) => {
         prog.update(6 + Math.round(rPct * 0.22), rLabel);
       },

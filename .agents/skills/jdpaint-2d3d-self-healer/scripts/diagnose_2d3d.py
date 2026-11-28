@@ -122,7 +122,7 @@ def analyze_image(image_path: str, out_dir: str, detail: float = 0.70, corners: 
     layers = dict(Counter(e.get("layerGroup", "Unknown") for e in ents))
 
     # Measure curve smoothness, mega-blob fusion, active 3D layer sync & floating short vertical grain lines
-    motif_nodes, motif_cubic, max_ring_pts = 0, 0, 0
+    motif_nodes, motif_cubic, max_ring_pts, max_blob_pts = 0, 0, 0, 0
     active_3d_cnt = 0
     short_unanchored_v = 0
     xs_all = [p["x"] for e in ents for p in (e.get("points") or [{"x": e.get("x1", 50)}, {"x": e.get("x2", 50)}])]
@@ -130,26 +130,52 @@ def analyze_image(image_path: str, out_dir: str, detail: float = 0.70, corners: 
     x_min_d = min(xs_all) if xs_all else 0.0
     x_max_d = max(xs_all) if xs_all else 100.0
     w_d = max(1e-3, x_max_d - x_min_d)
+    y_min_d = min(ys_all) if ys_all else 0.0
+    y_max_d = max(ys_all) if ys_all else 100.0
+    h_d = max(1e-3, y_max_d - y_min_d)
     margin_grain_cnt = 0
+    isolated_boxes: list[tuple[float, float, float, float, bool]] = []
 
     for e in ents:
         if (e.get("relief") or {}).get("enabled", False):
             active_3d_cnt += 1
         ps = e.get("points") or ([{"x": e["x1"], "y": e["y1"]}, {"x": e["x2"], "y": e["y2"]}] if e.get("type") == "line" else [])
         max_ring_pts = max(max_ring_pts, len(ps))
+        if ps:
+            exs = [p["x"] for p in ps]
+            eys = [p["y"] for p in ps]
+            ex0, ex1, ey0, ey1 = min(exs), max(exs), min(eys), max(eys)
+            ew, eh = ex1 - ex0, ey1 - ey0
+            is_narrow_molding = (len(e.get("holes") or []) == 0) and (min(ew, eh) < 6.5) and (max(ew, eh) >= min(ew, eh) * 4.5)
+            if not is_narrow_molding or len(ps) > 240:
+                max_blob_pts = max(max_blob_pts, len(ps))
+            if ((ex1 < x_min_d + w_d * 0.042) or (ex0 > x_max_d - w_d * 0.042)) and ew < w_d * 0.040 and eh < 25.0:
+                margin_grain_cnt += 1
+            is_sliver = (len(e.get("holes") or []) == 0) and (ew < 0.85) and (eh < 10.0) and (eh >= max(1.2, ew * 2.4))
+            isolated_boxes.append((ex0, ex1, ey0, ey1, is_sliver))
         if e.get("layerGroup") == "Raised Relief Motifs":
             for p in ps:
                 motif_nodes += 1
                 if p.get("hIn") or p.get("hOut"):
                     motif_cubic += 1
-        if ps:
-            exs = [p["x"] for p in ps]
-            eys = [p["y"] for p in ps]
-            ex0, ex1, ey0, ey1 = min(exs), max(exs), min(eys), max(eys)
-            if ((ex1 < x_min_d + w_d * 0.042) or (ex0 > x_max_d - w_d * 0.042)) and (ex1 - ex0) < w_d * 0.040 and (ey1 - ey0) < 25.0:
-                margin_grain_cnt += 1
-            if e.get("type") == "line" and abs(e["x2"] - e["x1"]) < 0.15 and abs(e["y2"] - e["y1"]) < 5.0:
-                short_unanchored_v += 1
+        if ps and e.get("type") == "line" and abs(e["x2"] - e["x1"]) < 0.15 and abs(e["y2"] - e["y1"]) < 5.0:
+            short_unanchored_v += 1
+
+    panel_grain_cnt = 0
+    for idx_b, (ax0, ax1, ay0, ay1, is_sl) in enumerate(isolated_boxes):
+        if not is_sl:
+            continue
+        isolated = True
+        for idx_o, (bx0, bx1, by0, by1, _) in enumerate(isolated_boxes):
+            if idx_o == idx_b:
+                continue
+            dx_g = max(0.0, max(ax0 - bx1, bx0 - ax1))
+            dy_g = max(0.0, max(ay0 - by1, by0 - ay1))
+            if dx_g < 1.6 and dy_g < 1.6:
+                isolated = False
+                break
+        if isolated:
+            panel_grain_cnt += 1
 
     cubic_ratio = round(motif_cubic / max(1, motif_nodes), 3) if motif_nodes > 0 else 1.0
     active_3d_ratio = round(active_3d_cnt / max(1, len(ents)), 3)
@@ -171,10 +197,10 @@ def analyze_image(image_path: str, out_dir: str, detail: float = 0.70, corners: 
         defects.append(f"LOW-COVERAGE: convergence={conv}")
     if motif_nodes > 0 and cubic_ratio < 0.75:
         defects.append(f"SQUARE-POCKET/ZIGZAG-FACETS: motif_cubic_ratio={cubic_ratio} < 0.75")
-    if max_ring_pts > 190:
-        defects.append(f"MERGED-BLOBS: max_ring_pts={max_ring_pts} exceeds 190")
-    if margin_grain_cnt > 4:
-        defects.append(f"GRAIN-TICKS: margin_grain_cnt={margin_grain_cnt} > 4")
+    if max_blob_pts > 190:
+        defects.append(f"MERGED-BLOBS: max_ring_pts={max_blob_pts} exceeds 190")
+    if margin_grain_cnt > 4 or panel_grain_cnt > 2:
+        defects.append(f"GRAIN-TICKS: margin={margin_grain_cnt} (>4) or panel={panel_grain_cnt} (>2)")
     if ents and active_3d_ratio < 0.85:
         defects.append(f"DEAD-3D-LAYERS: active_3d_ratio={active_3d_ratio} < 0.85")
     if r3d.get("is_planar_panel") and (mid_span < 0.25 or bot_span < 0.24 or bot_peak < 0.42):
@@ -237,6 +263,7 @@ def analyze_image(image_path: str, out_dir: str, detail: float = 0.70, corners: 
             "cubic_ratio": cubic_ratio,
             "max_ring_pts": max_ring_pts,
             "margin_grain_cnt": margin_grain_cnt,
+            "panel_grain_cnt": panel_grain_cnt,
             "short_vertical_cnt": short_unanchored_v,
             "active_3d_ratio": active_3d_ratio,
         },

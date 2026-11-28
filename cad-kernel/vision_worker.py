@@ -327,19 +327,41 @@ def _inpaint_watermarks(sub_bgr: np.ndarray, dc_sub: np.ndarray, L_sub: np.ndarr
     # Neutral bright overlays (aarsun/shutterstock) have low chroma saturation vs glossy wood grain speculars
     is_bright_wm = (L_sub > l_med + 20.0) & (rgb_sat < 14) & (dc_sub > 18.0)
     is_neutral_ink = (l_med > 82.0) & (luma_raw < 74.0) & (rgb_sat < 14) & ((L_sub < l_med * 0.72) | (dc_sub > 14.0))
-    # Pure crimson/red graphic ink (Doors Fair R~203, G~32 -> G/R~0.16) never matches warm oak/mahogany wood (G/R>=0.38)
-    is_red_accent = (r >= 145) & (r.astype(np.int16) - np.maximum(g, b).astype(np.int16) >= 115) & (g.astype(np.float32) < r.astype(np.float32) * 0.34) & (dc_sub > 18.0)
+    # Pure crimson/red graphic ink (Doors Fair R~203, G~32) never matches warm mahogany/terracotta wood in interior region
+    is_red_accent = (r >= 152) & (r.astype(np.int16) - np.maximum(g, b).astype(np.int16) >= 122) & (g.astype(np.float32) < r.astype(np.float32) * 0.34) & (dc_sub > 18.0)
     is_blue_accent = (b >= 125) & (b.astype(np.int16) - np.maximum(r, g).astype(np.int16) >= 42) & (r.astype(np.float32) < b.astype(np.float32) * 0.65) & (dc_sub > 16.0)
 
-    cand = is_bright_wm | is_neutral_ink | is_red_accent | is_blue_accent
+    cand_graphic = is_red_accent | is_blue_accent
+    cand_neutral = (is_bright_wm | is_neutral_ink) & (~cand_graphic)
     tot_px = vh_w * vw_w
     wm_u8 = np.zeros((vh_w, vw_w), dtype=np.uint8)
-    if 0 < int(cand.sum()) < int(tot_px * 0.055):
-        n_lbl, lbls, stats, _ = cv2.connectedComponentsWithStats(cand.astype(np.uint8) * 255)
+    if 0 < int(cand_graphic.sum()) < int(tot_px * 0.055):
+        n_lbl, lbls, stats, _ = cv2.connectedComponentsWithStats(cand_graphic.astype(np.uint8) * 255)
         max_comp = int(tot_px * 0.015)
         for ci in range(1, n_lbl):
-            if 4 <= int(stats[ci, cv2.CC_STAT_AREA]) <= max_comp:
-                wm_u8[lbls == ci] = 255
+            area_g = int(stats[ci, cv2.CC_STAT_AREA])
+            if not (4 <= area_g <= max_comp):
+                continue
+            by_g, bh_g = int(stats[ci, 1]), int(stats[ci, 3])
+            in_outer_g = (by_g + bh_g < vh_w * 0.16) or (by_g > vh_w * 0.84)
+            if not in_outer_g:
+                bx_g, bw_g = int(stats[ci, 0]), int(stats[ci, 2])
+                sub_r = r[by_g : by_g + bh_g, bx_g : bx_g + bw_g][lbls[by_g : by_g + bh_g, bx_g : bx_g + bw_g] == ci]
+                if sub_r.size > 0 and float(sub_r.mean()) < 172.0 and area_g < 80:
+                    continue
+            wm_u8[lbls == ci] = 255
+    if 0 < int(cand_neutral.sum()) < int(tot_px * 0.040):
+        n_lbl, lbls, stats, _ = cv2.connectedComponentsWithStats(cand_neutral.astype(np.uint8) * 255)
+        max_neu_comp = int(tot_px * 0.0025)
+        for ci in range(1, n_lbl):
+            area_c = int(stats[ci, cv2.CC_STAT_AREA])
+            if not (4 <= area_c <= max_neu_comp):
+                continue
+            bx_c, by_c, bw_c, bh_c = int(stats[ci, 0]), int(stats[ci, 1]), int(stats[ci, 2]), int(stats[ci, 3])
+            in_outer = (by_c + bh_c < vh_w * 0.16) or (by_c > vh_w * 0.84)
+            if not in_outer:
+                continue
+            wm_u8[lbls == ci] = 255
 
     # Catch dark/grey sub-tagline typography & TM stamps directly inside a detected watermark banner band
     if int(wm_u8.sum()) > 0:
@@ -776,13 +798,37 @@ def _extract_ai_model_recovery_vectors(
     except Exception:
         pass
 
-    # Extract balanced multi-level carved silhouette boundaries + adaptive edges
+    # Extract crisp non-bridging level-set edge ribbons (never knit panels into a multi-hole outer spiderweb)
     rel_u8 = np.clip(relief * 255.0, 0, 255).astype(np.uint8)
-    edge_c = cv2.Canny(rel_u8, 28, 78)
-    t_hi = np.where(rel_u8 >= int(np.percentile(rel_u8, 68)), 255, 0).astype(np.uint8)
-    t_lo = np.where(rel_u8 <= int(np.percentile(rel_u8, 26)), 255, 0).astype(np.uint8)
-    comb_m = cv2.bitwise_or(cv2.bitwise_xor(t_hi, t_lo), cv2.dilate(edge_c, np.ones((2, 2), np.uint8)))
-    comb_m = cv2.morphologyEx(comb_m, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    edge_c = cv2.Canny(rel_u8, 32, 86)
+    comb_m = cv2.dilate(edge_c, np.ones((2, 2), np.uint8))
+
+    rust_rec = _trace_field_rust(
+        comb_m,
+        off_x,
+        off_y,
+        sx_mm,
+        sy_mm,
+        detail=0.68,
+        corners=max(0.25, corners * 0.70),
+        min_area_px=max(24.0, vw * vh * 0.000045),
+        straight_tol_px=1.18,
+        layer_group="Carved Grooves & Panels",
+        smooth_sigma=0.88,
+    )
+    if rust_rec:
+        span_w, span_h = vw * sx_mm, vh * sy_mm
+        filtered_rec: list[dict[str, Any]] = []
+        for ent in rust_rec:
+            pts = ent.get("points") or []
+            if len(ent.get("holes", [])) > 8 and pts:
+                xs = [p["x"] for p in pts]; ys = [p["y"] for p in pts]
+                if (max(xs) - min(xs)) >= span_w * 0.45 and (max(ys) - min(ys)) >= span_h * 0.45:
+                    continue
+            ent["name"] = f"AI Relief Contour #{len(filtered_rec) + 1}"
+            ent["relief"] = {"enabled": True, "shape": "smooth", "heightMm": 0.45, "radiusMm": 0.75, "adaptiveRadius": True, "mode": "sub"}
+            filtered_rec.append(ent)
+        return filtered_rec
 
     bw_img = 255 - comb_m
     ok_r, pb_r = cv2.imencode(".png", cv2.cvtColor(bw_img, cv2.COLOR_GRAY2BGR))
@@ -1267,7 +1313,7 @@ def _extract_straight_cad_lines(
     """Detect clean straight architectural rails/stiles/panels via OpenCV LSD + centerline double-wall fusion."""
     vh, vw = gray_eq_u8.shape[:2]
     m_dim = min(vw, vh)
-    lsd = cv2.createLineSegmentDetector(cv2.LSD_REFINE_ADV)
+    lsd = cv2.createLineSegmentDetector(cv2.LSD_REFINE_STD)
     raw = lsd.detect(gray_eq_u8)[0]
     arch_mask = np.zeros((vh, vw), dtype=np.uint8)
     if raw is None or len(raw) == 0:
@@ -1288,23 +1334,27 @@ def _extract_straight_cad_lines(
         ang = abs(math.degrees(math.atan2(dy, dx))) % 180.0
         is_h = ang <= 2.2 or ang >= 177.8
         is_v = 87.8 <= ang <= 92.2
+        is_steep = abs(dy) >= abs(dx) * 2.5
         is_miter = (36.0 <= ang <= 54.0) or (126.0 <= ang <= 144.0)
         if not (is_h or is_v or is_miter or ln >= min_len * 2.0):
             continue
 
-        # Verify segment genuinely sits on a real carved edge/groove (never bare flat panel wood grain)
+        # Verify segment genuinely sits on a real carved edge/groove; allow softer shadowed bevels on long H/V rails
         xs_s = np.clip(np.round(np.linspace(x1, x2, 16)).astype(np.int32), 0, vw - 1)
         ys_s = np.clip(np.round(np.linspace(y1, y2, 16)).astype(np.int32), 0, vh - 1)
-        if float(zone_d[ys_s, xs_s].mean()) < 0.70:
+        is_long_hv = (is_h or is_v) and ln >= m_dim * 0.18
+        min_zone_cov = 0.48 if is_long_hv else 0.70
+        if float(zone_d[ys_s, xs_s].mean()) < min_zone_cov:
             continue
         ridge_cov = float(ridge_d[ys_s, xs_s].mean())
-        if ridge_cov < (0.56 if (is_v and ln < vh * 0.16) else 0.42):
+        min_ridge_cov = 0.24 if is_long_hv else (0.56 if (is_v and ln < vh * 0.16) else 0.42)
+        if ridge_cov < min_ridge_cov:
             continue
         if wm_sup is not None and float((wm_sup[ys_s, xs_s] > 0).mean()) > 0.25:
             continue
-        if is_v and ln < vh * 0.42 and (max(x1, x2) < near_margin or min(x1, x2) > vw - near_margin):
+        if is_steep and ln < vh * 0.36 and (max(x1, x2) < near_margin or min(x1, x2) > vw - near_margin):
             continue
-        if is_h and min(y1, y2) > vh * 0.905 and ln < vw * 0.28:
+        if is_h and min(y1, y2) > vh * 0.925 and ln < vw * 0.28:
             continue
 
         if is_h:
@@ -1409,7 +1459,7 @@ def _extract_straight_cad_lines(
         x1, y1, x2, y2, ln = m
         if ln < min_len:
             continue
-        if idx_m in v_set and ln < vh * 0.15:
+        if idx_m in v_set and ln < vh * 0.34:
             vx = 0.5 * (x1 + x2)
             vy_lo, vy_hi = min(y1, y2), max(y1, y2)
             top_anc = any(
@@ -1434,7 +1484,10 @@ def _extract_straight_cad_lines(
             xs_c = np.clip(np.round(np.linspace(x1, x2, 16)).astype(np.int32), 0, vw - 1)
             ys_c = np.clip(np.round(np.linspace(y1, y2, 16)).astype(np.int32), 0, vh - 1)
             r_cov = float(ridge_d[ys_c, xs_c].mean())
-            if not ((top_anc and bot_anc) or (flute_peers >= 2 and (top_anc or bot_anc or r_cov >= 0.60)) or (ln >= vh * 0.115 and r_cov >= 0.78)):
+            in_margin = (vx < vw * 0.115) or (vx > vw * 0.885)
+            if in_margin and not (top_anc or bot_anc):
+                continue
+            if not ((top_anc and bot_anc) or (flute_peers >= 2 and (top_anc or bot_anc or r_cov >= 0.60)) or (ln >= vh * 0.14 and r_cov >= 0.72 and (not in_margin))):
                 continue
         final_segs.append(m)
 
@@ -1662,14 +1715,26 @@ def _extract_wood_relief_vectors(
     )
     # Sharper crevice + saddle-valley split prevents adjacent overlapping motifs from bridging into mega-blobs
     crevice_cut = ((bh_fine_crev >= bh_fine_fl * 0.88) | (bh_sharp >= bh_sharp_fl * 0.90)) & (zone_closed > 0)
-    # Local contrast adaptation ensures shadowed roses, top berries, & dark ribbed petals equal sunlit leaf recall
+    # Augment local WhiteTopHat contrast adaptively with directional dome elevation ONLY on low-contrast side-lit sculptures
     env_wh = np.maximum(15.0, cv2.GaussianBlur(wh_petal, (0, 0), sigmaX=max(14.0, m_dim * 0.028)))
-    wh_score = wh_petal * 0.55 + np.clip((wh_petal / env_wh) * 28.0, 0.0, 90.0) * 0.45
+    wh_p90 = float(np.percentile(wh_petal, 90))
+    dome_w = float(np.clip((62.0 - wh_p90) / 28.0, 0.0, 0.36))
+    if dome_w > 0.02:
+        pos_dome = np.clip(
+            cv2.GaussianBlur(Lf, (0, 0), max(1.4, m_dim * 0.0022)) - cv2.GaussianBlur(Lf, (0, 0), max(16.0, m_dim * 0.030)),
+            0.0,
+            75.0,
+        )
+        wh_score = wh_petal * 0.48 + np.clip((wh_petal / env_wh) * 28.0, 0.0, 90.0) * 0.36 + pos_dome * dome_w
+        pos_gate = (wh_petal >= 2.6) | (pos_dome >= 8.5)
+    else:
+        wh_score = wh_petal * 0.55 + np.clip((wh_petal / env_wh) * 28.0, 0.0, 90.0) * 0.45
+        pos_gate = wh_petal >= 3.2
     pos_vals = wh_score[zone_dil > 0] if zone_dil.any() else wh_score
-    pos_floor_t = max(12.0, float(np.percentile(pos_vals, 42)) * 0.72) + detail_bias * 0.20
+    pos_floor_t = max(12.0, float(np.percentile(pos_vals, 42 if dome_w <= 0.02 else 40)) * (0.72 if dome_w <= 0.02 else 0.70)) + detail_bias * 0.20
     # Cut fine gradient/BlackHat saddles only along narrow dim valleys between bright raised domes
     ridge_valley = (g_f >= g_floor_f * 1.18) & ((bh_fine_crev >= bh_fine_fl * 0.58) | (bh_sharp >= bh_sharp_fl * 0.62)) & (wh_score < pos_floor_t * 1.65)
-    raised_raw = np.where((zone_dil > 0) & (wh_score >= pos_floor_t) & (wh_petal >= 3.2) & (~crevice_cut) & (~ridge_valley), 255, 0).astype(np.uint8)
+    raised_raw = np.where((zone_dil > 0) & (wh_score >= pos_floor_t) & pos_gate & (~crevice_cut) & (~ridge_valley), 255, 0).astype(np.uint8)
     raised_raw = cv2.morphologyEx(raised_raw, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
 
     def _split_oversized_necks(src_m: np.ndarray, *, for_groove: bool = False) -> np.ndarray:
@@ -1694,7 +1759,9 @@ def _extract_wood_relief_vectors(
                     (dist_m < local_pk * 0.62) & (dist_m <= max(6.0, m_dim * 0.0080))
                 )
                 if for_groove:
-                    gate = (dist_m < local_pk * 0.60) | (wh_sub >= pos_floor_t * 0.48) | (g_sub >= g_floor_f * 0.88)
+                    long_ch = (rw_i > vw * 0.30) or (rh_i > vh * 0.30)
+                    pk_frac = 0.68 if long_ch else 0.60
+                    gate = (dist_m < local_pk * pk_frac) | (wh_sub >= pos_floor_t * (0.34 if long_ch else 0.48)) | (g_sub >= g_floor_f * 0.88)
                 else:
                     gate = (bh_sub >= bh_sharp_fl * 0.28) | (g_sub >= g_floor_f * 0.72)
                 neck = (sub_m > 0) & is_pinch & gate
@@ -1722,13 +1789,13 @@ def _extract_wood_relief_vectors(
     min_hole_px = max(32, int(vw * vh * 0.000030 * noise_scale))
     max_grain_w = max(22, int(vw * 0.026))
 
-    # Derive structural carving frame bounds from long Architectural Frame lines so empty outer plank margins stay spotless
-    frame_y_bot = vh * 0.91
+    # Derive footer cut bound strictly near outer bottom stile rail so bottom panel arches never slice at 72%
+    frame_y_bot = vh * 0.94
     h_rails = [e for e in arch_lines if abs(e["y2"] - e["y1"]) <= 0.5 and abs(e["x2"] - e["x1"]) >= span_w * 0.25]
     if h_rails:
         max_ry = max(0.5 * (e["y1"] + e["y2"]) for e in h_rails)
         max_ry_px = (max_ry - off_y) / max(1e-6, sy_mm)
-        if max_ry_px >= vh * 0.72:
+        if max_ry_px >= vh * 0.865:
             frame_y_bot = min(vh - 4.0, max_ry_px + vh * 0.015)
 
     arch_corridor = cv2.dilate(arch_line_mask, np.ones((7, 7), np.uint8)) if arch_line_mask.any() else None
@@ -1749,9 +1816,13 @@ def _extract_wood_relief_vectors(
                 continue
             if (byi + bhi) < vh * 0.035 and bhi < vh * 0.025 and bwi < vw * 0.16:
                 continue
-            # Suppress outer bare-stile vertical wood-grain streaks inside outermost 10.5% margins
+            # Suppress image-border edge strips (e.g. bright right/left JPEG edge rim) & outer bare-stile vertical wood-grain streaks
+            touches_lr_edge = (bxi <= 5) or ((bxi + bwi) >= vw - 5)
+            touches_tb_edge = (byi <= 5) or ((byi + bhi) >= vh - 5)
+            if touches_lr_edge and bwi < bhi * 0.40 and (bwi <= max(20, int(vw * 0.028)) or (touches_tb_edge and bwi <= int(vw * 0.062) and bhi < vh * 0.28)):
+                continue
             in_outer_margin = ((bxi + bwi) <= vw * 0.105) or (bxi >= vw * 0.895)
-            if in_outer_margin and bwi <= max_grain_w * 1.45 and bhi < vh * 0.55:
+            if in_outer_margin and bwi <= max_grain_w * 1.45 and (bhi < vh * 0.55 or bwi <= max(14, int(vw * 0.018))):
                 continue
             if skip_arch and arch_corridor is not None and area < vw * vh * 0.04:
                 arch_ov = float((arch_corridor[byi : byi + bhi, bxi : bxi + bwi][cm] > 0).mean())
@@ -1766,6 +1837,8 @@ def _extract_wood_relief_vectors(
                 mean_w = area / max(1, bhi)
                 if (bhi >= bwi * 4.5 and bhi < vh * 0.22 and mean_w < max(8.5, vw * 0.0115)) or (bhi >= bwi * 3.9 and bhi < vh * 0.16 and mean_w < max(6.0, vw * 0.0088)) or (mn < 88.0 and pk < 116 and bhi < vh * 0.32) or (act_mn < 0.075 and bhi < vh * 0.50 and mn < 102.0):
                     continue
+            if bhi >= bwi * 1.85 and bwi <= max(18, int(vw * 0.018)) and area < min_a * 4.2 and (act_mn < 0.34 or bwi <= max(10, int(vw * 0.009))):
+                continue
             if not keep_rails and area < min_a * 1.6 and pk < 90:
                 continue
             if area < min_a * 2.4 and pk < 72 and act_mn < 0.16:
@@ -1778,7 +1851,12 @@ def _extract_wood_relief_vectors(
     clean_grooves = filter_mask_components(groove_mask, min_area, keep_rails=True, skip_arch=True)
     clean_raised_raw = filter_mask_components(raised_raw, max(44, int(min_area * 0.92)), keep_rails=False, skip_arch=True)
     if arch_line_mask.any():
-        clean_raised = _fill_tiny_holes(cv2.bitwise_and(clean_raised_raw, 255 - arch_line_mask), min_hole_px)
+        clean_raised = filter_mask_components(
+            cv2.bitwise_and(clean_raised_raw, 255 - arch_line_mask),
+            max(44, int(min_area * 0.92)),
+            keep_rails=False,
+            skip_arch=True,
+        )
     else:
         clean_raised = clean_raised_raw
 
@@ -1788,7 +1866,7 @@ def _extract_wood_relief_vectors(
     if arch_corridor is not None:
         exclusion_m = cv2.bitwise_or(exclusion_m, arch_corridor)
     raised_frac = float((clean_raised > 0).sum()) / max(1, vw * vh)
-    if raised_frac >= 0.012:
+    if raised_frac >= 0.0045:
         exclusion_m = cv2.bitwise_or(exclusion_m, cv2.dilate(clean_raised, np.ones((5, 5), np.uint8)))
     groove_sub = cv2.bitwise_and(clean_grooves, 255 - exclusion_m) if exclusion_m.any() else clean_grooves
     # Close tiny gaps along curved architectural borders cleanly, then break lacy inter-motif webs
@@ -1815,7 +1893,7 @@ def _extract_wood_relief_vectors(
 
     # Stage 3: Rust Multi-Core Subpixel Vectorization + Closed-Loop Convergence Verification
     all_ents: list[dict[str, Any]] = list(arch_lines)
-    if raised_frac >= 0.012:
+    if raised_frac >= 0.0045:
         all_ents.extend(
             _trace_field_rust(
                 clean_raised, off_x, off_y, sx_mm, sy_mm,
@@ -2250,16 +2328,23 @@ def _solve_photometric_sfs_fft(bgr: np.ndarray, fg_mask: np.ndarray) -> np.ndarr
             norm_l = math.hypot(lx_est, ly_est)
             lx, ly = lx_est / norm_l, ly_est / norm_l
 
-    # Integrate oriented slope gradient along directional light + gradient crest symmetry
-    # In FFT domain: F(z) = (-j*wx*F(p) - j*wy*F(q)) / (wx^2 + wy^2)
-    wx = np.fft.fftfreq(w) * 2.0 * math.pi
-    wy = np.fft.fftfreq(h) * 2.0 * math.pi
+    # Homogeneous Neumann reflection padding eliminates periodic FFT wrap-around edge cliffs on sunlit photos
+    gx_z = gx * fg.astype(np.float32)
+    gy_z = gy * fg.astype(np.float32)
+    gx_z[:, 0] = gx_z[:, -1] = 0.0
+    gy_z[0, :] = gy_z[-1, :] = 0.0
+    pad = max(16, min(w, h) // 8)
+    gx_p = cv2.copyMakeBorder(gx_z, pad, pad, pad, pad, cv2.BORDER_REFLECT_101)
+    gy_p = cv2.copyMakeBorder(gy_z, pad, pad, pad, pad, cv2.BORDER_REFLECT_101)
+    hp, wp = gx_p.shape
+    wx = np.fft.fftfreq(wp) * 2.0 * math.pi
+    wy = np.fft.fftfreq(hp) * 2.0 * math.pi
     WX, WY = np.meshgrid(wx, wy)
     denom = WX ** 2 + WY ** 2 + 1e-4
-    FP = np.fft.fft2(gx * fg.astype(np.float32))
-    FQ = np.fft.fft2(gy * fg.astype(np.float32))
+    FP = np.fft.fft2(gx_p)
+    FQ = np.fft.fft2(gy_p)
     FZ = (-1j * WX * FP - 1j * WY * FQ) / denom
-    z_sfs = np.real(np.fft.ifft2(FZ)).astype(np.float32)
+    z_sfs = np.real(np.fft.ifft2(FZ))[pad : pad + h, pad : pad + w].astype(np.float32)
 
     # Pure Poisson integrated Frankot-Chellappa surface (NO unsigned gradient crater-rim spikes!)
     vals = z_sfs[fg]
